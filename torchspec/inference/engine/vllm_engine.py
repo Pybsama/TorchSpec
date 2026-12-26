@@ -40,9 +40,11 @@ from typing import Any
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
+from transformers import AutoConfig
 
 from torchspec.inference.engine.base import InferenceEngine
 from torchspec.ray.ray_actor import RayActor
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.logging import logger, setup_file_logging
 from torchspec.utils.misc import get_default_eagle3_aux_layer_ids
 
@@ -58,25 +60,6 @@ _PROTECTION_ENGINE_KEYS = frozenset(
         "master_port",
         "speculative_config",
         "kv_transfer_config",
-    }
-)
-
-# Target architectures whose vLLM model returns
-# ``(IntermediateTensors, aux_hidden_states)`` from a non-last pipeline stage.
-#
-# Our vLLM patch stack enables aux capture on every PP rank, which also removes
-# the ``SupportsPP`` check that made stock vLLM reject this configuration at
-# config time.  A model without that return contract therefore builds its aux
-# list on each stage, discards it, and dies much later inside memory profiling
-# with an unpack error that names nothing relevant.  Keep this in sync with
-# ``patches/vllm/<image-tag>/vllm_pp_hidden_states.patch``.
-_PER_STAGE_AUX_CAPTURE_ARCHITECTURES = frozenset(
-    {
-        "KimiK3ForConditionalGeneration",
-        "KimiLinearForCausalLM",
-        "Qwen2ForCausalLM",
-        "Qwen3ForCausalLM",
-        "Qwen3_5ForConditionalGeneration",
     }
 )
 
@@ -108,6 +91,7 @@ class VllmEngine(InferenceEngine, RayActor):
         self._headless_monitor_thread = None
         self._mooncake_config = None
         self._hidden_size = None
+        self._context_limit = None
         self.local_gpu_id = None
 
         setup_file_logging("inference", self.rank, group=engine_group)
@@ -122,6 +106,30 @@ class VllmEngine(InferenceEngine, RayActor):
         if world_size % pp_size != 0:
             raise ValueError(f"vLLM world_size={world_size} must be divisible by pp_size={pp_size}")
         return world_size // pp_size, pp_size
+
+    @staticmethod
+    def _check_attn_res_stage_boundaries(
+        num_layers: int, pp_size: int, capture_ids: list[int]
+    ) -> None:
+        """Reject captures of the last layer of a non-final pipeline stage.
+
+        An AttnRes capture (Kimi K3) is scored with the next layer's weights,
+        which that stage does not hold. vLLM also rejects this, but only after
+        loading the weights and only when the AttnRes stream is enabled.
+        """
+        # Optional package.
+        from vllm.distributed.utils import get_pp_indices  # noqa: PLC0415
+
+        # Capture id N is the output of 0-based layer N - 1.
+        stage_ends = [get_pp_indices(num_layers, rank, pp_size)[1] for rank in range(pp_size - 1)]
+        clashes = [layer_id - 1 for layer_id in capture_ids if layer_id in stage_ends]
+        if clashes:
+            raise ValueError(
+                f"Cannot capture layers {clashes}: each is the last layer of a non-final "
+                f"pipeline stage (pp_size={pp_size}, stages end after layers "
+                f"{[end - 1 for end in stage_ends]}). Move the stage boundary with "
+                "VLLM_PP_LAYER_PARTITION or change aux_hidden_states_layers."
+            )
 
     def init(
         self,
@@ -155,10 +163,6 @@ class VllmEngine(InferenceEngine, RayActor):
             # initialize their own Mooncake stores via MooncakeConfig.from_env().
             mooncake_config.export_env()
 
-            from torchspec.transfer.mooncake.utils import (
-                check_mooncake_master_available,
-            )
-
             check_mooncake_master_available(
                 mooncake_config.master_server_address,
                 mooncake_config.metadata_server,
@@ -178,9 +182,7 @@ class VllmEngine(InferenceEngine, RayActor):
                     f"Using default aux hidden state layer ids: {self.aux_hidden_state_layer_ids}"
                 )
 
-        from transformers import AutoConfig as _AC
-
-        _outer_cfg = _AC.from_pretrained(
+        _outer_cfg = AutoConfig.from_pretrained(
             self.args.target_model_path,
             trust_remote_code=getattr(self.args, "trust_remote_code", True),
         )
@@ -195,6 +197,7 @@ class VllmEngine(InferenceEngine, RayActor):
         # [0, num_hidden_layers]; we keep ids up to num_hidden_layers
         # (the pre-`norm` slot, see final-layer block below).
         num_layers = _cfg.num_hidden_layers
+        self._context_limit = getattr(_cfg, "max_position_embeddings", None)
         self.aux_hidden_state_layer_ids = [
             lid + 1 for lid in self.aux_hidden_state_layer_ids if lid < num_layers
         ]
@@ -223,7 +226,11 @@ class VllmEngine(InferenceEngine, RayActor):
             self.num_gpus_per_engine,
             pp_size,
         )
-        self._check_per_stage_capture_support(pp_size, getattr(_outer_cfg, "architectures", None))
+
+        if getattr(_cfg, "attn_res_block_size", None) is not None:
+            self._check_attn_res_stage_boundaries(
+                num_layers, pp_size, self.aux_hidden_state_layer_ids
+            )
 
         logger.info(
             f"VllmEngine rank {self.rank}: BEFORE init - "
@@ -341,7 +348,7 @@ class VllmEngine(InferenceEngine, RayActor):
 
         max_seq_length = getattr(self.args, "max_seq_length", None)
         if max_seq_length:
-            engine_kwargs["max_model_len"] = max_seq_length
+            engine_kwargs["max_model_len"] = self._max_model_len(max_seq_length)
 
         if dist_init_addr:
             host, port_str = dist_init_addr.rsplit(":", 1)
@@ -369,7 +376,8 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"(node_rank={self.node_rank}) with layers={self.aux_hidden_state_layer_ids}"
             )
         else:
-            from vllm import LLM
+            # Optional package.
+            from vllm import LLM  # noqa: PLC0415
 
             self._engine = LLM(**engine_kwargs)
             logger.info(
@@ -377,38 +385,26 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"with layers={self.aux_hidden_state_layer_ids}"
             )
 
-    @staticmethod
-    def _check_per_stage_capture_support(pp_size: int, architectures: list[str] | None) -> None:
-        """Reject pipeline parallelism for targets that cannot capture per stage.
+    def _max_model_len(self, max_seq_length: int) -> int:
+        """Pad the length so vLLM accepts prompts of ``max_seq_length`` tokens.
 
-        Hidden-state extraction under PP needs every stage to hand back the aux
-        layers it owns.  Only the models listed in
-        ``_PER_STAGE_AUX_CAPTURE_ARCHITECTURES`` do that; the rest silently drop
-        theirs, so a run would train on fragments that no stage ever wrote.
+        Extraction is prefill only, but vLLM requires ``max_tokens >= 1`` and
+        rejects a prompt that fills ``max_model_len``, as truncated datasets
+        contain. It also rejects a value above the target's context limit.
+
+        The result is rounded up because, on hybrid models such as Qwen3.8, vLLM
+        sizes hidden-state cache blocks by the common divisor of this length and
+        the attention block size. An odd length gives one token per memory page.
         """
-        if pp_size <= 1:
-            return
-
-        supported = sorted(_PER_STAGE_AUX_CAPTURE_ARCHITECTURES)
-        if not architectures:
-            raise ValueError(
-                "vllm_pp_size > 1 requires a target model whose architecture is known "
-                "to capture aux hidden states on every pipeline stage, but the target "
-                f"config declares no architectures. Supported: {supported}"
+        limit = getattr(self, "_context_limit", None)
+        if isinstance(limit, int) and max_seq_length >= limit:
+            logger.warning(
+                f"max_seq_length={max_seq_length} reaches the target's context limit "
+                f"({limit}); stock vLLM will reject prompts of {max_seq_length} tokens or more"
             )
-
-        unsupported = [
-            arch for arch in architectures if arch not in _PER_STAGE_AUX_CAPTURE_ARCHITECTURES
-        ]
-        if unsupported:
-            raise ValueError(
-                f"Target architectures {unsupported} do not implement per-stage aux "
-                f"hidden-state capture, so vllm_pp_size={pp_size} would publish "
-                "fragments that no pipeline stage writes. Use vllm_pp_size=1, or add "
-                "the non-last-rank capture return to the model in "
-                "patches/vllm/<image-tag>/vllm_pp_hidden_states.patch and list it in "
-                f"_PER_STAGE_AUX_CAPTURE_ARCHITECTURES. Supported: {supported}"
-            )
+            return max_seq_length
+        rounded = (max_seq_length // 1024 + 1) * 1024
+        return min(rounded, limit) if isinstance(limit, int) else rounded
 
     def _init_headless_executor(self, engine_kwargs: dict) -> None:
         """Start the vLLM MP follower protocol without creating an LLM front end.
@@ -419,11 +415,12 @@ class VllmEngine(InferenceEngine, RayActor):
         second EngineCore on each follower and makes it issue control-plane
         collective RPCs without the leader message queue.
         """
-        from vllm import EngineArgs
-        from vllm.config import CompilationConfig
-        from vllm.config.kv_transfer import KVTransferConfig
-        from vllm.usage.usage_lib import UsageContext
-        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+        # Optional package.
+        from vllm import EngineArgs  # noqa: PLC0415
+        from vllm.config import CompilationConfig  # noqa: PLC0415
+        from vllm.config.kv_transfer import KVTransferConfig  # noqa: PLC0415
+        from vllm.usage.usage_lib import UsageContext  # noqa: PLC0415
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor  # noqa: PLC0415
 
         headless_kwargs = dict(engine_kwargs)
 
@@ -467,8 +464,6 @@ class VllmEngine(InferenceEngine, RayActor):
         max_len = engine_kwargs.get("max_model_len")
         if max_len is None:
             return base
-
-        from transformers import AutoConfig
 
         hf_cfg = AutoConfig.from_pretrained(
             self.args.target_model_path,
@@ -549,7 +544,8 @@ class VllmEngine(InferenceEngine, RayActor):
                 f"data_id length {len(data_id)} does not match batch size {batch_size}"
             )
 
-        from vllm import SamplingParams
+        # Optional package.
+        from vllm import SamplingParams  # noqa: PLC0415
 
         sampling_params = SamplingParams(max_tokens=1, temperature=0)
 
@@ -648,7 +644,8 @@ class VllmEngine(InferenceEngine, RayActor):
         mm_data: dict = {}
         images = mm_input.get("images")
         if images:
-            from vllm.multimodal.utils import fetch_image
+            # Optional package.
+            from vllm.multimodal.utils import fetch_image  # noqa: PLC0415
 
             loaded = VllmEngine._resolve_media(images, fetch_image)
             if loaded:
@@ -656,7 +653,8 @@ class VllmEngine(InferenceEngine, RayActor):
         videos = mm_input.get("videos")
         if videos:
             try:
-                from vllm.multimodal.utils import fetch_video
+                # Optional package.
+                from vllm.multimodal.utils import fetch_video  # noqa: PLC0415
 
                 loaded = VllmEngine._resolve_media(videos, fetch_video)
             except ImportError:
@@ -763,8 +761,6 @@ class VllmEngine(InferenceEngine, RayActor):
         }
 
     def _get_hidden_size_from_engine(self) -> int:
-        from transformers import AutoConfig
-
         config = AutoConfig.from_pretrained(
             self.args.target_model_path,
             trust_remote_code=getattr(self.args, "trust_remote_code", True),

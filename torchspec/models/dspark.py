@@ -43,7 +43,8 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from torchspec.models.dflash import DFlashModel
+from torchspec.models.dflash import DFlashModel, block_accept_counts
+from torchspec.models.ops.loss import validate_dspark_loss_weights
 
 
 class DSparkModel(DFlashModel):
@@ -72,8 +73,6 @@ class DSparkModel(DFlashModel):
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
-        # Keep this import local to avoid a cycle through the training config.
-        from torchspec.config.preflight import validate_dspark_loss_weights
 
         validate_dspark_loss_weights(
             self.ce_loss_alpha,
@@ -126,8 +125,9 @@ class DSparkModel(DFlashModel):
         """DSpark training forward.
 
         Returns DFlashModel.forward's metrics plus a dict of detached per-component
-        ``(numerator, denominator)`` pairs (ce_loss / l1_loss / confidence_loss) and
-        the additive loss terms. ``loss`` is the combined ce+l1+confidence
+        ``(numerator, denominator)`` pairs (ce_loss / l1_loss / confidence_loss), the
+        ``accept_counts`` of every slot (DSpark has no anchor slot), and the additive
+        loss terms. ``loss`` is the combined ce+l1+confidence
         objective; the per-position metrics are cross-entropy based (acceptance
         proxy). DSparkTrainer unpacks the extra elements; the rest of DFlash's
         aggregation is reused unchanged.
@@ -273,6 +273,9 @@ class DSparkModel(DFlashModel):
             loss_per_position = (ce_per_token * eval_mask).sum(dim=(0, 1)) / count_pp
             acc_per_position = (
                 correct.view(bsz, n_blocks, self.block_size).float().sum(dim=(0, 1)) / count_pp
+            )
+            loss_components["accept_counts"] = block_accept_counts(
+                correct.view(bsz, n_blocks, self.block_size), eval_bool
             )
 
         return (

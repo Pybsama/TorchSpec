@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import torch
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import InterpolationToMissingValueError, MissingMandatoryValue
 
@@ -48,7 +49,20 @@ from torchspec.config.train_config import (
     load_config,
 )
 from torchspec.config.utils import generate_draft_model_config
+from torchspec.models.draft.auto import AutoDraftModelConfig
+from torchspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
+from torchspec.models.draft.dflash2 import DFlash2Config
+from torchspec.models.draft.dspark import DSparkConfig
+from torchspec.models.ops.loss import validate_dflash_loss_weights, validate_dspark_loss_weights
+from torchspec.offline.dataset import (
+    OfflineDataset,
+    check_training_capture,
+    configure_offline_args,
+)
+from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
+from torchspec.training.lr_scheduler import validate_wsd_decay_config
 from torchspec.utils.logging import logger
+from torchspec.utils.misc import resolve_target_num_hidden_layers
 
 _VALID_DFLASH_LOSS_OBJECTIVES = frozenset({"decay", "dpace"})
 _VALID_EAGLE3_LOSS_TYPES = frozenset({"forward_kl", "lk_alpha", "lk_lambda"})
@@ -545,66 +559,6 @@ def validate_placement_args(args: argparse.Namespace) -> None:
         )
 
 
-def validate_dflash_loss_weights(
-    ce_loss_alpha: float,
-    l1_loss_alpha: float,
-    *,
-    require_positive_total: bool = True,
-) -> None:
-    """Validate DFlash CE/L1 loss weights."""
-    ce = float(ce_loss_alpha)
-    l1 = float(l1_loss_alpha)
-    for name, value in (("dflash_ce_loss_alpha", ce), ("dflash_l1_loss_alpha", l1)):
-        if not math.isfinite(value) or value < 0.0:
-            raise ValueError(f"{name} must be finite and >= 0, got {value}")
-    if require_positive_total and (ce + l1) <= 0.0:
-        raise ValueError(
-            "At least one DFlash loss weight must be positive "
-            f"(got dflash_ce_loss_alpha={ce}, dflash_l1_loss_alpha={l1}); "
-            "all-zero weights produce zero gradients even on supervised tokens."
-        )
-
-
-def validate_dspark_loss_weights(
-    ce_loss_alpha: float,
-    l1_loss_alpha: float,
-    confidence_head_alpha: float,
-    *,
-    has_confidence_head: bool,
-) -> None:
-    """Validate DSpark CE/L1/confidence loss weights.
-
-    Rejects negative/non-finite weights and configurations where every active
-    loss component has zero weight (including a positive confidence weight when
-    ``enable_confidence_head`` is disabled).
-    """
-    ce = float(ce_loss_alpha)
-    l1 = float(l1_loss_alpha)
-    conf = float(confidence_head_alpha)
-    for name, value in (
-        ("dspark_ce_loss_alpha", ce),
-        ("dspark_l1_loss_alpha", l1),
-        ("dspark_confidence_head_alpha", conf),
-    ):
-        if not math.isfinite(value) or value < 0.0:
-            raise ValueError(f"{name} must be finite and >= 0, got {value}")
-
-    effective_conf = conf if has_confidence_head else 0.0
-    if (ce + l1 + effective_conf) <= 0.0:
-        detail = (
-            " (enable_confidence_head=false disables confidence loss)"
-            if conf > 0.0 and not has_confidence_head
-            else ""
-        )
-        raise ValueError(
-            "At least one active DSpark loss weight must be positive "
-            f"(got dspark_ce_loss_alpha={ce}, dspark_l1_loss_alpha={l1}, "
-            f"dspark_confidence_head_alpha={conf}, "
-            f"enable_confidence_head={has_confidence_head}){detail}; "
-            "all-zero active weights produce zero gradients on supervised tokens."
-        )
-
-
 def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config: Any) -> bool:
     """Return whether ``target_num_hidden_layers`` was explicitly declared on the draft config.
 
@@ -614,7 +568,6 @@ def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config
     omitted default from an explicit ``target_num_hidden_layers: 36`` without adding
     non-schema attributes to ``PretrainedConfig``.
     """
-    from torchspec.models.draft.dflash2 import DFlash2Config
 
     if isinstance(draft_model_config, DFlash2Config):
         return True
@@ -637,31 +590,6 @@ def _draft_target_depth_is_explicit(args: argparse.Namespace, draft_model_config
     return True
 
 
-def _resolve_target_num_hidden_layers(
-    args: argparse.Namespace, *, local_files_only: bool = True
-) -> int | None:
-    """Read target depth from configuration data without loading model code."""
-    target_model_path = getattr(args, "target_model_path", None)
-    if not target_model_path or not isinstance(target_model_path, str):
-        return None
-
-    try:
-        from transformers import PretrainedConfig
-
-        target_config, _ = PretrainedConfig.get_config_dict(
-            str(Path(target_model_path).expanduser()),
-            local_files_only=local_files_only,
-            cache_dir=getattr(args, "model_download_dir", None),
-        )
-        text_config = target_config.get("text_config")
-        depth = text_config.get("num_hidden_layers") if isinstance(text_config, dict) else None
-        if depth is None:
-            depth = target_config.get("num_hidden_layers")
-        return int(depth) if depth is not None else None
-    except (OSError, TypeError, ValueError):
-        return None
-
-
 def expected_dflash_target_layer_ids(
     draft_model_config: Any,
     *,
@@ -673,7 +601,6 @@ def expected_dflash_target_layer_ids(
     Use the target depth established by preflight. Return ``(None, False)``
     when the draft supplies neither explicit IDs nor a usable target depth.
     """
-    from torchspec.models.draft.dflash import build_target_layer_ids
 
     explicit_ids = getattr(draft_model_config, "target_layer_ids", None)
     if explicit_ids is not None:
@@ -719,6 +646,7 @@ def _resolve_dflash_target_depths(
     *,
     algo: str,
     fetch_target_config: bool,
+    require_target_config: bool,
 ) -> tuple[int | None, int | None]:
     """Return the draft-declared and target-resolved decoder depths."""
     raw_target_num_hidden = getattr(draft_model_config, "target_num_hidden_layers", None)
@@ -729,10 +657,10 @@ def _resolve_dflash_target_depths(
         else None
     )
     target_path = getattr(args, "target_model_path", None)
-    resolved_target_depth = _resolve_target_num_hidden_layers(
+    resolved_target_depth = resolve_target_num_hidden_layers(
         args, local_files_only=not fetch_target_config
     )
-    if resolved_target_depth is None and fetch_target_config and target_path:
+    if resolved_target_depth is None and require_target_config and target_path:
         raise ValueError(
             f"Could not resolve {algo} target model depth from model.target_model_path="
             f"{target_path!r}. Supply a readable target config before launching training."
@@ -784,7 +712,9 @@ def _configure_dflash_capture(
         args,
         draft_model_config,
         algo=algo,
-        fetch_target_config=allow_remote_target_config and engine_type != "offline",
+        fetch_target_config=allow_remote_target_config,
+        # Offline training starts no engine here, so only the trainers must be able to read it.
+        require_target_config=allow_remote_target_config and engine_type != "offline",
     )
     target_path = getattr(args, "target_model_path", None)
     effective_target_num_hidden = (
@@ -919,11 +849,19 @@ def _configure_dflash_capture(
                     f"got {invalid_ids}."
                 )
         if warnings is not None:
+            outcome = "exact capture-layer derivation and equality check are deferred until launch."
+            if allow_remote_target_config and engine_type == "offline":
+                # An offline launch has no later step that compares the layers.
+                outcome = (
+                    "the offline capture is only compared with inference.aux_hidden_states_layers."
+                    if actual_layer_ids
+                    else "the layers of the offline capture are not compared with the ones "
+                    "training expects."
+                )
             warnings.append(
                 f"{algo} draft config provides neither target_layer_ids nor a target depth, "
                 "and model.target_model_path="
-                f"{getattr(args, 'target_model_path', None)!r} could not be read locally; "
-                "exact capture-layer derivation and equality check are deferred until launch."
+                f"{getattr(args, 'target_model_path', None)!r} could not be read locally; {outcome}"
             )
 
     if draft_num_target_was_null:
@@ -1019,9 +957,6 @@ def validate_and_configure_dflash(
         ValueError: The draft, capture, or loss settings are inconsistent.
         NotImplementedError: The inference engine or tokenization mode is unsupported.
     """
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
 
     if not isinstance(draft_model_config, DFlashConfig):
         return {}
@@ -1126,7 +1061,6 @@ def _validate_dcp_files(directory: Path) -> None:
 
 def _validate_rng_file(path: Path) -> None:
     """Verify a saved RNG file and its CPU generator states."""
-    import torch
 
     try:
         rng = torch.load(path, map_location="cpu", weights_only=True)
@@ -1304,7 +1238,6 @@ def _validate_dcp_load_path(
 
 def validate_checkpoint_config(args: argparse.Namespace) -> tuple[CheckpointPlan, list[str]]:
     """Validate checkpoint / warm-start / resume settings and classify mode."""
-    from torchspec.training.checkpoint import resolve_initial_draft_checkpoint
 
     warnings: list[str] = []
     initial_draft_path = getattr(args, "initial_draft_model_path", None)
@@ -1363,7 +1296,10 @@ def validate_checkpoint_config(args: argparse.Namespace) -> tuple[CheckpointPlan
 
 
 def validate_offline_dataset_config(
-    args: argparse.Namespace, draft_model_config: Any | None = None
+    args: argparse.Namespace,
+    draft_model_config: Any | None = None,
+    warnings: list[str] | None = None,
+    allow_remote_target_config: bool = True,
 ) -> dict[str, str]:
     """Validate offline replay dataset metadata on CPU.
 
@@ -1373,10 +1309,15 @@ def validate_offline_dataset_config(
     if getattr(args, "inference_engine_type", None) != "offline":
         return {}
 
-    from torchspec.offline.dataset import OfflineDataset, configure_offline_args
-
-    offline_dataset = OfflineDataset(args.offline_data_path)
+    offline_dataset = OfflineDataset(
+        args.offline_data_path, checksum=getattr(args, "offline_checksum", False)
+    )
     configure_offline_args(offline_dataset, args)
+    capture_warnings = check_training_capture(
+        offline_dataset, args, local_files_only=not allow_remote_target_config
+    )
+    if warnings is not None:
+        warnings.extend(capture_warnings)
     metadata_path = offline_dataset.root / "dataset.json"
     derived_sources = {
         "inference.last_hidden_states_prenorm": f"offline_dataset:{metadata_path}",
@@ -1405,7 +1346,6 @@ def resolve_draft_model_config(
     args: argparse.Namespace, *, allow_target_autogenerate: bool = True
 ) -> Any | None:
     """Load explicit ``draft_model_config`` or optionally auto-generate from target."""
-    from torchspec import AutoDraftModelConfig
 
     draft_config_path = getattr(args, "draft_model_config", None)
     if draft_config_path is not None:
@@ -1425,10 +1365,6 @@ def resolve_draft_model_config(
 
 
 def _algorithm_name(args: argparse.Namespace, draft_model_config: Any | None) -> str:
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
-
     if isinstance(draft_model_config, DFlash2Config):
         return "DFlash2"
     if isinstance(draft_model_config, DSparkConfig):
@@ -1468,9 +1404,6 @@ def _build_preflight_report(
     Label each value with its source or derivation. Include the checkpoint plan
     and carry forward warnings about partial or deferred validation.
     """
-    from torchspec.models.draft.dflash import DFlashConfig
-    from torchspec.models.draft.dflash2 import DFlash2Config
-    from torchspec.models.draft.dspark import DSparkConfig
 
     algorithm = _algorithm_name(flat_args, draft_model_config)
     entries: list[PreflightEntry] = []
@@ -1776,14 +1709,10 @@ def resolve_and_validate_config(
     if draft_model_config is not None:
         flat_args.draft_model_config_obj = draft_model_config
 
-    from torchspec.models.draft.dflash import DFlashConfig
-
     is_dflash = isinstance(draft_model_config, DFlashConfig)
     if flat_args.lr_decay_style == "WSD" and (
         flat_args.lr_total_steps is None or flat_args.lr_total_steps > 0
     ):
-        from torchspec.training.lr_scheduler import validate_wsd_decay_config
-
         validate_wsd_decay_config(flat_args, prefer_dflash_keys=is_dflash)
 
     dflash_warnings: list[str] = []
@@ -1801,7 +1730,13 @@ def resolve_and_validate_config(
         validate_eagle3_config(flat_args)
 
     prev_prenorm_source = sources.get("inference.last_hidden_states_prenorm", "default")
-    offline_sources = validate_offline_dataset_config(flat_args, draft_model_config)
+    offline_warnings: list[str] = []
+    offline_sources = validate_offline_dataset_config(
+        flat_args,
+        draft_model_config,
+        warnings=offline_warnings,
+        allow_remote_target_config=allow_remote_target_config,
+    )
     sources.update(offline_sources)
     if (
         "inference.last_hidden_states_prenorm" not in offline_sources
@@ -1811,7 +1746,7 @@ def resolve_and_validate_config(
         sources["inference.last_hidden_states_prenorm"] = "derived"
 
     checkpoint_plan, checkpoint_warnings = validate_checkpoint_config(flat_args)
-    warnings = [*dflash_warnings, *checkpoint_warnings]
+    warnings = [*dflash_warnings, *offline_warnings, *checkpoint_warnings]
     if (
         "inference.last_hidden_states_prenorm" in offline_sources
         and raw_last_hs_prenorm is not None

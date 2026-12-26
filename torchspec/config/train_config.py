@@ -27,6 +27,7 @@ from typing import Any, Optional
 from omegaconf import DictConfig, OmegaConf
 
 from torchspec.config.inference_config import InferenceConfig, _validate_inference_batch_config
+from torchspec.data.renderers.smg import effective_renderer
 from torchspec.data.utils import is_local_data_path
 from torchspec.utils.logging import logger
 
@@ -289,6 +290,17 @@ def _validate_vocab_mapping_config(config: DictConfig) -> None:
 
 
 def _validate_offline_config(config: DictConfig) -> None:
+    storage_backend = config.inference.offline.storage_backend
+    if storage_backend not in ("pt", "segment"):
+        raise ValueError(
+            f"inference.offline.storage_backend must be 'pt' or 'segment', got {storage_backend!r}"
+        )
+    if config.inference.offline.disk_limit_gb is not None and (
+        storage_backend != "segment" and config.inference.inference_engine_type != "offline"
+    ):
+        raise ValueError(
+            "inference.offline.disk_limit_gb requires inference.offline.storage_backend=segment"
+        )
     if config.inference.inference_engine_type == "offline":
         if not config.inference.offline.data_path:
             raise ValueError(
@@ -434,7 +446,6 @@ def config_to_flat_args(config: DictConfig) -> argparse.Namespace:
                 _add(f"{prefix}{key}", val, f"{section_name}.{key}")
 
     # --- Computed / alias fields ---
-    from torchspec.data.renderers.smg import effective_renderer
 
     flat["renderer"] = effective_renderer(argparse.Namespace(**flat))
     flat["world_size"] = flat["training_num_nodes"] * flat["training_num_gpus_per_node"]

@@ -25,7 +25,9 @@ Data flow:
                 iter(fetcher)          queue.get()      store.get(key)     pad & batch
 """
 
+import functools
 import queue
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -46,6 +48,11 @@ from torchspec.utils.distributed import (
 from torchspec.utils.logging import logger
 
 
+@functools.lru_cache(maxsize=None)
+def _receive_copy_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
+
+
 def _clone_fragment_before_receive_buffer_reuse(
     tensors: Dict[str, torch.Tensor],
 ) -> Dict[str, torch.Tensor]:
@@ -54,12 +61,37 @@ def _clone_fragment_before_receive_buffer_reuse(
     CUDA clones are asynchronous, while Mooncake writes the registered receive
     buffer outside CUDA stream ordering. Synchronize the clone stream before a
     subsequent GET can reuse and overwrite that buffer.
+
+    The clones run on their own stream: the prefetch thread shares the default
+    stream with training, and synchronizing that would wait for queued compute.
     """
-    cloned = {name: tensor.clone() for name, tensor in tensors.items()}
-    cuda_tensor = next((tensor for tensor in cloned.values() if tensor.is_cuda), None)
-    if cuda_tensor is not None:
-        torch.cuda.current_stream(cuda_tensor.device).synchronize()
+    source = next((tensor for tensor in tensors.values() if tensor.is_cuda), None)
+    if source is None:
+        return {name: tensor.clone() for name, tensor in tensors.items()}
+
+    consumer_stream = torch.cuda.current_stream(source.device)
+    copy_stream = _receive_copy_stream(source.device)
+    with torch.cuda.stream(copy_stream):
+        cloned = {name: tensor.clone() for name, tensor in tensors.items()}
+    copy_stream.synchronize()
+    for tensor in cloned.values():
+        if tensor.is_cuda:
+            # Keep the memory from the next clone until the consumer has read it.
+            tensor.record_stream(consumer_stream)
     return cloned
+
+
+def _detach_from_receive_buffer(store, tensors: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Copy a GPUDirect GET's tensors out of the shared receive buffer.
+
+    The collator also copies, but asynchronously on the CUDA stream. The next GET
+    writes the buffer outside that stream, so it could land before the copy has
+    run. Tensors that do not view the buffer are returned as they are.
+    """
+    views = getattr(store, "views_receive_buffer", None)
+    if views is not None and views(tensors):
+        return _clone_fragment_before_receive_buffer_reuse(tensors)
+    return tensors
 
 
 @dataclass
@@ -71,6 +103,81 @@ class TrainSample:
     last_turn_loss_only: Optional[bool] = None
     metadata: Optional[Dict[str, Any]] = None
     data_id: Optional[str] = None
+
+
+def load_vllm_layer_fragments(
+    store,
+    sample: TrainSample,
+    manifest: list[dict[str, Any]],
+    dtypes: dict[str, torch.dtype],
+    device: torch.device,
+) -> Dict[str, torch.Tensor]:
+    """Assemble a sample that vLLM published as one Mooncake object per captured layer."""
+    metadata = sample.metadata or {}
+    if not metadata.get("vllm_pp_complete", False):
+        raise RuntimeError(f"Incomplete vLLM PP sample: mooncake_key={sample.mooncake_key}")
+
+    seq_len = sample.tensor_shapes["input_ids"][0]
+    hidden_size = sample.tensor_shapes["last_hidden_states"][-1]
+    # A missing layer would otherwise only show up as narrower hidden states.
+    num_last = sum(entry["role"] == "last_hidden_states" for entry in manifest)
+    num_hidden = len(manifest) - num_last
+    if (
+        num_last != 1
+        or num_hidden == 0
+        or num_hidden * hidden_size != sample.tensor_shapes["hidden_states"][-1]
+    ):
+        raise RuntimeError(f"Invalid vLLM PP layer manifest for {sample.mooncake_key}")
+
+    fragment_shapes = {
+        "hidden_states": (seq_len, hidden_size),
+        "input_ids": (seq_len,),
+    }
+    fragment_dtypes = {
+        "hidden_states": dtypes.get("hidden_states", torch.bfloat16),
+        "input_ids": torch.int64,
+    }
+
+    hidden_states = []
+    last_hidden_states = None
+    input_ids = None
+    for entry in manifest:
+        key = entry["mooncake_key"]
+        tensors = store.get(
+            key=key,
+            shapes=fragment_shapes,
+            dtypes=fragment_dtypes,
+            device=device,
+        ).to_tensor_dict()
+
+        cloned = _clone_fragment_before_receive_buffer_reuse(tensors)
+        layer_hidden = cloned["hidden_states"]
+        layer_input_ids = cloned["input_ids"]
+        if input_ids is None:
+            input_ids = layer_input_ids
+        elif not torch.equal(input_ids, layer_input_ids):
+            raise RuntimeError(f"vLLM PP input_ids mismatch for fragment {key}")
+
+        if entry["role"] == "last_hidden_states":
+            last_hidden_states = layer_hidden
+        else:
+            hidden_states.append(layer_hidden)
+
+    return {
+        "hidden_states": torch.cat(hidden_states, dim=-1),
+        "last_hidden_states": last_hidden_states,
+        "input_ids": input_ids,
+    }
+
+
+def remove_vllm_layer_fragments(store, manifest: list[dict[str, Any]]) -> None:
+    """Remove every per-layer object named by a vLLM manifest from Mooncake."""
+    for entry in manifest:
+        store.remove_eagle3_tensors(
+            entry["mooncake_key"],
+            has_last_hidden_states=False,
+            has_target=False,
+        )
 
 
 class MooncakeDataset(IterableDataset):
@@ -160,7 +267,10 @@ class MooncakeDataset(IterableDataset):
         metadata = sample.metadata or {}
         pp_manifest = metadata.get("vllm_pp_layer_manifest")
         if pp_manifest is not None:
-            result = self._load_vllm_pp_layers(sample, pp_manifest, dtypes)
+            result = load_vllm_layer_fragments(
+                self.mooncake_store, sample, pp_manifest, dtypes, self.device
+            )
+            remove_vllm_layer_fragments(self.mooncake_store, pp_manifest)
         else:
             tensors = self.mooncake_store.get(
                 key=sample.mooncake_key,
@@ -170,7 +280,10 @@ class MooncakeDataset(IterableDataset):
             )
 
             tensor_dict = tensors.to_tensor_dict()
-            if self._batch_size > 1:
+            detached = _detach_from_receive_buffer(self.mooncake_store, tensor_dict)
+            if detached is not tensor_dict:
+                result = detached
+            elif self._batch_size > 1:
                 # Clone to prevent use-after-free: collator holds sample N while
                 # fetching N+1, but cleanup frees the Mooncake buffer (Issue 31).
                 # Note: clone() converts pinned → unpinned, breaking non_blocking
@@ -187,71 +300,6 @@ class MooncakeDataset(IterableDataset):
         if sample.last_turn_loss_only is not None:
             result["last_turn_loss_only"] = sample.last_turn_loss_only
         return result
-
-    def _load_vllm_pp_layers(
-        self,
-        sample: TrainSample,
-        manifest: list[dict[str, Any]],
-        dtypes: dict[str, torch.dtype],
-    ) -> Dict[str, Any]:
-        metadata = sample.metadata or {}
-        if not metadata.get("vllm_pp_complete", False):
-            raise RuntimeError(f"Incomplete vLLM PP sample: mooncake_key={sample.mooncake_key}")
-
-        seq_len = sample.tensor_shapes["input_ids"][0]
-        hidden_size = sample.tensor_shapes["last_hidden_states"][-1]
-        fragment_shapes = {
-            "hidden_states": (seq_len, hidden_size),
-            "input_ids": (seq_len,),
-        }
-        fragment_dtypes = {
-            "hidden_states": dtypes.get("hidden_states", torch.bfloat16),
-            "input_ids": torch.int64,
-        }
-
-        hidden_states = []
-        last_hidden_states = None
-        input_ids = None
-        fragment_keys = []
-        for entry in manifest:
-            key = entry["mooncake_key"]
-            tensors = self.mooncake_store.get(
-                key=key,
-                shapes=fragment_shapes,
-                dtypes=fragment_dtypes,
-                device=self.device,
-            ).to_tensor_dict()
-
-            cloned = _clone_fragment_before_receive_buffer_reuse(tensors)
-            layer_hidden = cloned["hidden_states"]
-            layer_input_ids = cloned["input_ids"]
-            if input_ids is None:
-                input_ids = layer_input_ids
-            elif not torch.equal(input_ids, layer_input_ids):
-                raise RuntimeError(f"vLLM PP input_ids mismatch for fragment {key}")
-
-            if entry["role"] == "last_hidden_states":
-                last_hidden_states = layer_hidden
-            else:
-                hidden_states.append(layer_hidden)
-
-            fragment_keys.append(key)
-
-        if not hidden_states or last_hidden_states is None or input_ids is None:
-            raise RuntimeError(f"Invalid vLLM PP layer manifest for {sample.mooncake_key}")
-
-        for key in fragment_keys:
-            self.mooncake_store.remove_eagle3_tensors(
-                key,
-                has_last_hidden_states=False,
-                has_target=False,
-            )
-
-        return {
-            "hidden_states": torch.cat(hidden_states, dim=-1),
-            "last_hidden_states": last_hidden_states,
-            "input_ids": input_ids,
-        }
 
     def _cleanup_mooncake_data(self, sample: TrainSample) -> None:
         """Remove data from mooncake store to release buffer space."""
@@ -500,6 +548,7 @@ class MooncakeDataset(IterableDataset):
                 dtypes=dtypes,
                 device=self.device,
             ).to_tensor_dict()
+            tensors = _detach_from_receive_buffer(self.mooncake_store, tensors)
             tensors.update(self._local_usp_loss_and_position(item, shapes["input_ids"][-1]))
 
             self.mooncake_store.remove_eagle3_tensors(
@@ -690,7 +739,6 @@ class PrefetchedDataFetcher:
         except Exception as e:
             # Preserve the original traceback so re-raise in __next__
             # points to the actual failure site, not to __next__ itself.
-            import sys
 
             self._error = e.with_traceback(sys.exc_info()[2])
         finally:

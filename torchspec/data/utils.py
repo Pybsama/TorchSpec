@@ -19,10 +19,12 @@
 # SOFTWARE.
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+import pyarrow.parquet as pq
 import torch
 from datasets import IterableDataset, load_dataset
 from huggingface_hub import hf_hub_download, list_repo_files
@@ -423,8 +425,6 @@ def estimate_row_count(data_path):
             return sum(1 for _ in f)
     if data_path.endswith(".parquet"):
         try:
-            import pyarrow.parquet as pq
-
             return pq.ParquetFile(data_path).metadata.num_rows
         except Exception:
             return None
@@ -482,6 +482,26 @@ def _load_hub_parquet_dataset(data_path: str):
     return load_dataset("parquet", data_files=urls, split="train", streaming=True)
 
 
+def local_directory_data_files(data_path: str) -> tuple[str, list[str]]:
+    """The format and sorted files ``load_hf_dataset`` reads from a local directory.
+
+    The first format with any file under the directory (searched recursively)
+    wins: JSON/JSONL, then Parquet, then Arrow. Files of other formats are not read.
+    """
+    patterns = {
+        "json": ["*.json", "*.jsonl"],
+        "parquet": ["*.parquet"],
+        "arrow": ["*.arrow"],
+    }
+    for fmt, globs in patterns.items():
+        files = []
+        for g in globs:
+            files.extend(str(p) for p in Path(data_path).rglob(g))
+        if files:
+            return fmt, sorted(files)
+    raise ValueError(f"No supported dataset files found in local directory: {data_path}")
+
+
 def load_hf_dataset(data_path: str):
     """Load dataset as a streaming IterableDataset.
 
@@ -500,20 +520,8 @@ def load_hf_dataset(data_path: str):
             return load_dataset(fmt, data_files=data_path, split="train", streaming=True)
 
         if os.path.isdir(data_path):
-            patterns = {
-                "json": ["*.json", "*.jsonl"],
-                "parquet": ["*.parquet"],
-                "arrow": ["*.arrow"],
-            }
-            for fmt, globs in patterns.items():
-                files = []
-                for g in globs:
-                    files.extend(str(p) for p in Path(data_path).rglob(g))
-                if files:
-                    return load_dataset(
-                        fmt, data_files=sorted(files), split="train", streaming=True
-                    )
-            raise ValueError(f"No supported dataset files found in local directory: {data_path}")
+            fmt, files = local_directory_data_files(data_path)
+            return load_dataset(fmt, data_files=files, split="train", streaming=True)
 
         raise FileNotFoundError(f"Local dataset path not found: {data_path}")
 
@@ -545,7 +553,6 @@ def load_hf_dataset(data_path: str):
         # Schema inference / card-parsing failures (e.g., mixed-type columns in
         # Arrow/Parquet, malformed dataset_info YAML). Fall back to direct file
         # streaming — parquet first, then JSON/JSONL.
-        import logging
 
         log = logging.getLogger(__name__)
         log.info(f"load_dataset failed for '{data_path}' ({e}), trying direct file streaming")

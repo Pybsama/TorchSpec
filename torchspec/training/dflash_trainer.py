@@ -25,14 +25,17 @@ from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
+from transformers import AutoConfig
 
 from torchspec.models.dflash import DFlashModel
 from torchspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+from torchspec.models.target.target_utils import load_synced_target_lm_head
 from torchspec.training import checkpoint
 from torchspec.training.fsdp import apply_fsdp2, fsdp2_load_full_state_dict
 from torchspec.training.lr_scheduler import resolve_wsd_decay_params
 from torchspec.training.optimizer import BF16Optimizer
 from torchspec.training.trainer import Trainer
+from torchspec.transfer.mooncake.utils import check_mooncake_master_available
 from torchspec.utils.distributed import get_gloo_group
 from torchspec.utils.logging import logger
 
@@ -91,10 +94,6 @@ class DFlashTrainer(Trainer):
         mooncake_config=None,
     ) -> int:
         if mooncake_config is not None:
-            from torchspec.transfer.mooncake.utils import (
-                check_mooncake_master_available,
-            )
-
             check_mooncake_master_available(
                 mooncake_config.master_server_address, mooncake_config.metadata_server
             )
@@ -124,8 +123,6 @@ class DFlashTrainer(Trainer):
                 not hasattr(config, "target_num_hidden_layers")
                 or config.target_num_hidden_layers is None
             ):
-                from transformers import AutoConfig
-
                 target_config = AutoConfig.from_pretrained(
                     target_model_path,
                     trust_remote_code=getattr(self.args, "trust_remote_code", True),
@@ -228,8 +225,6 @@ class DFlashTrainer(Trainer):
     # ------------------------------------------------------------------
 
     def _init_target_lm_head(self, target_model_path: str) -> None:
-        from torchspec.models.target.target_utils import load_synced_target_lm_head
-
         # The norm exists to make the target's pre-norm hidden states usable, so a
         # run whose objective never reads them must not fail on loading it.
         load_norm = self._last_hs_prenorm and self.dflash.uses_target_hidden_states
@@ -430,6 +425,37 @@ class DFlashTrainer(Trainer):
         avg_loss = ((pred_loss_pp * weighted_counts).sum() / safe_weighted_count).item()
         return avg_loss, avg_acc
 
+    def _accept_metrics(self, all_step_metrics: list[dict], prefix: str) -> dict:
+        """Pool the models' ``accept_counts`` into ``accept_len`` and per-slot accept rates.
+
+        ``accept_len`` is 1 + the mean accepted run per block, the 1 being the target's
+        own token; a run also ends at the first unsupervised slot, as a served run
+        ends with the response. ``accept_rate_<i>`` is slot ``i``'s acceptance rate
+        given an accepted prefix. Unlike ``simulated_acc_len`` this does not assume
+        slots fail independently. It averages over blocks placed at every sampled
+        anchor and scores against the training labels, so it ranks checkpoints but is
+        not comparable with a served accept length: a verifier starts each block
+        after the last accepted token and so spends more steps where drafting is hard.
+        """
+        pairs = [m["accept_counts"] for m in all_step_metrics if "accept_counts" in m]
+        if not pairs:
+            return {}
+        packed = torch.stack(
+            [torch.stack((p.detach().float(), r.detach().float())) for p, r in pairs]
+        ).sum(dim=0)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+        passed, reached = packed[:, self._anchor_slot_offset :]
+        rates = torch.where(reached > 0, passed / reached.clamp(min=1.0), torch.zeros_like(passed))
+        blocks = reached[:1]
+        values = torch.cat([blocks, passed.sum().reshape(1), rates]).tolist()
+        if values[0] <= 0:
+            return {}
+        metrics = {f"{prefix}accept_len": 1.0 + values[1] / values[0]}
+        for i, rate in enumerate(values[2:]):
+            metrics[f"{prefix}accept_rate_{i}"] = rate
+        return metrics
+
     def _reduce_loss_components(self, all_step_metrics: list[dict], prefix: str) -> dict:
         """Reduce extra loss components into ``{prefix}{key}`` token-pooled means.
 
@@ -533,11 +559,14 @@ class DFlashTrainer(Trainer):
             metrics[f"eval/acc_{i}"] = pred_acc_pp[i].item()
 
         metrics.update(self._reduce_loss_components(all_step_metrics, "eval/"))
+        metrics.update(self._accept_metrics(all_step_metrics, "eval/"))
 
         if dist.get_rank() == 0:
+            accept_len = metrics.get("eval/accept_len")
             logger.info(
                 f"eval: loss={weighted_avg_loss:.4f}, acc={avg_acc:.4f}, "
                 f"sim_acc_len={simulated_acc_len:.2f}"
+                + (f", accept_len={accept_len:.3f}" if accept_len is not None else "")
             )
 
         return metrics
@@ -618,8 +647,9 @@ class DFlashTrainer(Trainer):
         pred_acc_pp = avg_acc_pp[self._anchor_slot_offset :]
         pred_count_pp = count_pp[self._anchor_slot_offset :]
 
-        # Simulated accepted length: acc_0 + acc_0*acc_1 + ... + prod(acc_0..acc_{B-2})
-        # Models the expected number of consecutively accepted draft tokens.
+        # acc_0 + acc_0*acc_1 + ...: treats slots as failing independently, so it
+        # underestimates the accepted run when failures cluster. Kept for continuity;
+        # accept_len is the exact figure.
         cumulative = 1.0
         simulated_acc_len = 0.0
         for i in range(pred_acc_pp.shape[0]):
@@ -647,6 +677,7 @@ class DFlashTrainer(Trainer):
             metrics[f"train/acc_{i}"] = pred_acc_pp[i].item()
 
         metrics.update(self._reduce_loss_components(all_step_metrics, "train/"))
+        metrics.update(self._accept_metrics(all_step_metrics, "train/"))
 
         # Sub-timing breakdown (forward vs backward)
         fwd_ms = sum(

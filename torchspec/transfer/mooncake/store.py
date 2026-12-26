@@ -20,11 +20,14 @@
 
 import threading
 import time
+import uuid
 from abc import ABC
+from importlib.metadata import version
 from typing import Any, Dict, Optional, Sequence
 
 import torch
 from mooncake.store import MooncakeDistributedStore
+from packaging.version import Version
 
 from torchspec.config.mooncake_config import MooncakeConfig
 from torchspec.transfer.mooncake.buffers import (
@@ -34,6 +37,14 @@ from torchspec.transfer.mooncake.buffers import (
     HostBufferPool,
 )
 from torchspec.utils.logging import logger
+
+# Mooncake ErrorCode::LEASE_EXPIRED. The Python binding returns integer statuses.
+_LEASE_EXPIRED = -707
+_MAX_LEASE_RETRIES = 2
+
+
+class MooncakeLeaseExpiredError(RuntimeError):
+    """No complete read under a valid lease within the retry budget."""
 
 
 class MooncakeHiddenStateStore(ABC):
@@ -133,6 +144,20 @@ class MooncakeHiddenStateStore(ABC):
             self.config.device_name or "(auto-discovery)",
             self._gpu_direct_available,
             pool_size,
+        )
+
+    def views_receive_buffer(self, tensors: Dict[str, Any]) -> bool:
+        """True when a GET returned views of the registered GPU receive buffer.
+
+        The next GPUDirect GET overwrites that buffer outside CUDA stream
+        ordering, so a caller that keeps the views past it must copy them first.
+        """
+        buf = self._gpu_receive_buffer
+        if buf is None or not buf.ptr:
+            return False
+        return any(
+            isinstance(t, torch.Tensor) and t.is_cuda and t.untyped_storage().data_ptr() == buf.ptr
+            for t in tensors.values()
         )
 
     def _setup_gpu_direct(self, device: torch.device = None) -> None:
@@ -317,7 +342,6 @@ class MooncakeHiddenStateStore(ABC):
 
     def warmup_rdma(self) -> None:
         """Do a small test PUT to warm up the RDMA data path."""
-        import uuid
 
         self._ensure_initialized()
         if self._host_buffer_pool is None:
@@ -359,6 +383,59 @@ class MooncakeHiddenStateStore(ABC):
         else:
             results = [self._store.is_exist(key) for key in key_list]
         return {key: result == 1 for key, result in zip(key_list, results)}
+
+    def read_registered(
+        self, keys: Sequence[str], buffer_ptrs: Sequence[int], sizes: Sequence[int]
+    ) -> int:
+        """Read one sample into caller-owned registered memory; returns the number of retries.
+
+        A BatchGet can report an expired lease *after* copying bytes, so those
+        bytes cannot be trusted. Reissue the entire read to get fresh leases, even
+        when only some keys expired. The retry budget starts at the first expiry:
+        charging the original read would prevent any retry when the budget equals
+        the lease TTL. Any other failed or short read raises.
+        """
+        if not keys or len(keys) != len(buffer_ptrs) or len(keys) != len(sizes):
+            raise ValueError("Expected one pointer and size per Mooncake key")
+        self._ensure_initialized()
+        start = time.monotonic()
+        budget = self.config.get_retry_max_wait_seconds
+        deadline = None
+        retries = 0
+        while True:
+            results = self._store.batch_get_into(keys, buffer_ptrs, sizes)
+            if len(results) != len(keys):
+                raise RuntimeError(
+                    f"batch_get_into returned {len(results)} results for {len(keys)} keys"
+                )
+            expired = []
+            for key, status, size in zip(keys, results, sizes):
+                if status == _LEASE_EXPIRED:
+                    expired.append(key)
+                elif status not in (0, size):
+                    raise RuntimeError(
+                        f"batch_get_into failed for {key}: got {status}, expected 0 or {size}"
+                    )
+            if not expired:
+                return retries
+
+            now = time.monotonic()
+            if retries == 0 and budget > 0:
+                deadline = now + budget
+            if retries >= _MAX_LEASE_RETRIES or (deadline is not None and now >= deadline):
+                raise MooncakeLeaseExpiredError(
+                    f"batch_get_into LEASE_EXPIRED for {expired} after {retries + 1} "
+                    f"attempts in {now - start:.3f}s ({sum(sizes)} bytes)"
+                )
+            retries += 1
+            logger.warning(
+                "Mooncake lease expired after %.3fs for %s, rereading all %d keys (retry %d/%d)",
+                now - start,
+                expired,
+                len(keys),
+                retries,
+                _MAX_LEASE_RETRIES,
+            )
 
     def wait_for_keys(
         self,
@@ -423,10 +500,6 @@ class MooncakeHiddenStateStore(ABC):
                 "Requires mooncake-transfer-engine >= 0.3.10.post1."
             )
         try:
-            from importlib.metadata import version
-
-            from packaging.version import Version
-
             installed = Version(version("mooncake-transfer-engine"))
             if installed >= Version("0.3.10.post1"):
                 return
@@ -445,7 +518,8 @@ class MooncakeHiddenStateStore(ABC):
         if not self.config.enable_hard_pin:
             return
         try:
-            from mooncake.store import ReplicateConfig
+            # Missing in old versions.
+            from mooncake.store import ReplicateConfig  # noqa: PLC0415
 
             cfg = ReplicateConfig()
             if hasattr(cfg, "with_hard_pin"):

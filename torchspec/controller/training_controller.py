@@ -49,15 +49,20 @@ Batch Size Design:
 """
 
 import copy
+import random
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 
 import ray
 from ray.util.queue import Queue
 
+from torchspec.data.dataset import load_conversation_dataset
+from torchspec.data.preprocessing import generate_vocab_mapping
 from torchspec.data.utils import length_grouped_order
+from torchspec.offline.dataset import OfflineDataset, input_digest
 from torchspec.training.data_fetcher import TrainSample
 from torchspec.utils.logging import logger
 from torchspec.utils.memory import estimate_tensor_bytes
@@ -216,8 +221,6 @@ class AsyncTrainingController:
             raise ValueError(f"Unknown dataset split: {split!r}")
 
         if getattr(args, "inference_engine_type", None) == "offline":
-            from torchspec.offline.dataset import OfflineDataset
-
             dataset = OfflineDataset(args.offline_data_path)
             return [
                 {
@@ -233,8 +236,6 @@ class AsyncTrainingController:
         )
         if not data_path:
             return []
-
-        from torchspec.data.dataset import load_conversation_dataset
 
         dataset_args = args
         if split == "eval":
@@ -270,8 +271,6 @@ class AsyncTrainingController:
         """
         data = list(self._stored_dataset)
         if self._shuffle_dataset:
-            import random
-
             rng = random.Random(self._dataset_seed + self._dataset_epoch)
             rng.shuffle(data)
 
@@ -325,6 +324,47 @@ class AsyncTrainingController:
         logger.info(f"Controller loaded eval dataset: {count} samples")
         return count
 
+    def skip_saved(self, saved_ids: dict[str, set[str]]) -> tuple[int, int]:
+        """Drop samples an earlier capture saved; return the remaining train and eval sizes."""
+        self._stored_dataset = [
+            sample
+            for sample in self._stored_dataset
+            if str(sample["data_id"]) not in saved_ids["train"]
+        ]
+        self._stored_eval_dataset = [
+            sample
+            for sample in self._stored_eval_dataset
+            if self._eval_data_id(sample["data_id"]) not in saved_ids["eval"]
+        ]
+        sizes = len(self._stored_dataset), len(self._stored_eval_dataset)
+        logger.info("Samples left to capture: %d train, %d eval", *sizes)
+        return sizes
+
+    def input_digests(self) -> dict[str, dict[str, str | None]]:
+        """Digest of every stored sample's model input, by split and captured data id."""
+        digests: dict[str, dict[str, str | None]] = {"train": {}, "eval": {}}
+
+        def add(split: str, data_id: str, sample: dict) -> None:
+            previous = digests[split].get(data_id, "")
+            if previous is None:
+                return  # An earlier sample with this id has no digest.
+            digests[split][data_id] = input_digest(
+                sample,
+                max_seq_length=getattr(self.args, "max_seq_length", None),
+                previous=previous,
+            )
+
+        for sample in self._stored_dataset:
+            add("train", str(sample["data_id"]), sample)
+        for sample in self._stored_eval_dataset:
+            add("eval", self._eval_data_id(sample["data_id"]), sample)
+        return digests
+
+    def _eval_data_id(self, raw_id: Any) -> str:
+        if getattr(self.args, "inference_engine_type", None) == "offline":
+            return str(raw_id)
+        return f"eval_{raw_id}"
+
     def get_dataset_size(self) -> int:
         if self._stored_dataset is None:
             raise RuntimeError(
@@ -342,7 +382,6 @@ class AsyncTrainingController:
         Requires the dataset to have been loaded with defer_tokenization=False,
         since vocab mapping needs input_ids.
         """
-        from torchspec.data.preprocessing import generate_vocab_mapping
 
         assert self._stored_dataset is not None, "No stored dataset for vocab mapping"
         assert "input_ids" in self._stored_dataset[0], (
@@ -586,12 +625,7 @@ class AsyncTrainingController:
         eval_entries: list[InferenceInput] = []
         for sample in dataset:
             if isinstance(sample, dict):
-                raw_id = sample.get("data_id") or self._generate_data_id()
-                data_id = (
-                    str(raw_id)
-                    if getattr(self.args, "inference_engine_type", None) == "offline"
-                    else f"eval_{raw_id}"
-                )
+                data_id = self._eval_data_id(sample.get("data_id") or self._generate_data_id())
                 self._eval_data_ids.add(data_id)
                 entry = InferenceInput(
                     data_id=data_id,

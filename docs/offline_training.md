@@ -45,6 +45,116 @@ python -m torchspec.train_entry \
 This uses one GPU for training and does not start an inference engine. The
 saved dataset can be reused for as many training runs as needed.
 
+## Choose a storage backend
+
+`torchspec.offline.generate` writes one of two formats. Training detects which one
+a dataset uses, so its config does not need this setting.
+
+| `inference.offline.storage_backend` | Files | Use it for |
+|---|---|---|
+| `pt` (default) | One `.pt` file per sample | Small captures that are cheap to repeat |
+| `segment` | Files of about 1 GiB that each hold many samples | Captures that are large or slow to repeat |
+
+```bash
+python -m torchspec.offline.generate \
+  --config configs/sglang_qwen3_8b_dflash.yaml \
+  --output outputs/qwen3-8b-dflash-offline-segment \
+  inference.offline.storage_backend=segment \
+  inference.inference_num_gpus=1 \
+  inference.inference_num_gpus_per_node=1
+```
+
+With `segment`:
+
+- **Loading skips a copy.** Each sample is read from its file straight into the buffer
+  Mooncake sends from. With `pt`, it is mapped into memory and then copied there.
+- **An interrupted capture stays usable.** Samples are committed in batches of up
+  to 16 samples or about 1 GiB. After a crash, the dataset holds every batch
+  committed before it.
+- **Resuming skips saved samples.** Run the same command again and only the missing
+  samples go through the target model. With `pt`, a resumed capture runs inference
+  for every sample and skips only the write.
+
+The format is chosen when the output directory is created. To switch an existing
+directory, capture again with `--overwrite` or to a new path.
+
+Do not start two captures on the same directory. With `segment`, a file lock refuses the
+second one. Some network mounts have no locks, or apply them only within one node, such
+as Lustre with `localflock` or NFS with `nolock`. A second writer there is usually caught
+when it saves, but two saves at the same moment can still lose samples. `pt` has no such
+protection.
+
+### Disk space
+
+Before it creates a file, a `segment` capture checks that the whole file fits. It stops when
+the file would:
+
+- leave less than `inference.offline.disk_reserve_gb` free on the disk (default 10), or
+- grow the dataset's segment files past `inference.offline.disk_limit_gb` (default: no
+  limit). Set this on a shared disk or one with a quota, which the free space may not show.
+  The dataset's journal, a few hundred bytes per sample, is not counted.
+
+Both are in GiB. Free space is read again for every file, because other processes may write to
+the same disk. If the disk still fills up while a file is being written, the capture stops in
+the same way, but may lose the samples of the last unfinished batch.
+
+The capture then exits with an error that says how many samples are saved and why it stopped.
+Those samples stay valid. Free some space or change the setting, then run the same command
+again without `--overwrite` to capture the rest. If there is still no room for a file of
+1 GiB, it stops before loading the target model. A single sample larger than that is only
+checked when it is saved.
+
+`--overwrite` deletes nothing if there would be no room for a file of 1 GiB, or of the old
+dataset's largest sample file, even without the old dataset. It cannot tell in advance that the new
+samples are larger than that, or that a filesystem snapshot or a reflinked copy still holds the
+old files' space. It also deletes nothing when the disk has no free space at all.
+
+`pt` captures do not check the disk.
+
+### Checks when resuming
+
+A resumed capture must continue the one it started as. It stops before capturing anything if:
+
+- the target model path, the captured layers, or `inference.store_last_hidden_states`
+  changed. These are recorded in `dataset.json`.
+- the input of a saved sample changed, for example because of a different dataset,
+  tokenizer, chat template or `max_seq_length`. Each saved sample records a digest of its
+  tokens and loss mask.
+
+Adding new samples to the dataset and resuming works. If the target's chat template prints
+the current date, adding samples on a later day changes the input of the saved ones too. Pass
+`--allow-changed-input` to keep the saved samples and resume anyway. This is refused when the
+draft model has a reduced vocabulary (`draft_vocab_size`), which would then be chosen from the
+changed input instead of the saved samples.
+
+The model is compared by path only, so replacing the weights at the same path goes
+unnoticed, as does changing an image or video behind an unchanged URL. Samples that hold
+decoded videos are not checked. A different inference engine or `extra_args` only gives
+a warning, because most engine options do not change the results. Changing the
+engine stops the resume if the new one would save other layers for the same list, if the list
+is not in ascending order, or if one of them is vLLM or TensorRT-LLM and the number of
+target layers was not recorded or could not be read. Captures made before these checks existed resume with a warning.
+
+Training stops if the capture holds other layers than the training config expects, or
+another number of layers than an EAGLE3 draft takes. The number is also checked before a
+capture starts, and so is the list itself: no engine takes repeated layers or layers
+that the target model does not have, except that vLLM and TensorRT-LLM drop too high ones. vLLM
+needs ascending order. Training only warns when the target model path differs, because the same model can have another
+path on the training machine.
+
+### Optional checksums
+
+Tensor data is not checked by default, because hashing every byte slows down both
+capture and training. A changed byte in a hidden state then goes unnoticed. Lost or
+truncated files and damaged sample descriptions are always detected, and training
+stops with the sample's id and file.
+
+To check tensor data as well, set `inference.offline.checksum=true` for the capture,
+which stores a CRC32 for each sample. Set it again for training to verify every sample
+on each load. A dataset captured without checksums cannot be verified later, but one
+captured with them can still be trained without verifying. CRC32 detects accidental
+damage, not deliberate changes.
+
 ## Use your own data
 
 Override the dataset path while materializing:

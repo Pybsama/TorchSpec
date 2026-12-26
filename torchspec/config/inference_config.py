@@ -79,7 +79,7 @@ class VllmConfig:
 
     Uses vLLM's ``extract_hidden_states`` speculative method with a
     ``MooncakeHiddenStatesConnector`` KV Connector for hidden states
-    retrieval (requires vLLM >= 0.18.0).
+    retrieval (requires vLLM >= 0.35.0).
     """
 
     # Parallelism
@@ -156,6 +156,15 @@ class OfflineTrainingConfig:
 
     data_path: Optional[str] = None
     num_engines: int = 1
+    # Format torchspec.offline.generate writes: "pt" or "segment". Training detects it.
+    storage_backend: str = "pt"
+    # Checksum tensor data when capturing to "segment" and verify it on every load. Off by
+    # default because it slows down both.
+    checksum: bool = False
+    # A capture to "segment" stops, and can resume, before it leaves less than this many GiB
+    # free on the disk, or before its segment files grow past the limit.
+    disk_reserve_gb: float = 10.0
+    disk_limit_gb: Optional[float] = None
 
 
 @dataclass

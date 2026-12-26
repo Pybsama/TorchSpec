@@ -20,18 +20,16 @@
 
 import ctypes
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
 from torchspec.transfer.mooncake.helpers import _format_bytes
 from torchspec.transfer.mooncake.store import MooncakeHiddenStateStore
 from torchspec.utils.distributed import get_usp_rank_coords
 from torchspec.utils.logging import logger
 from torchspec.utils.usp import split_usp_batch
-
-if TYPE_CHECKING:
-    from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
 
 # Static lookup for dtype → element size in bytes (avoids creating a tensor
 # on every call to _compute_tensor_size).
@@ -50,6 +48,13 @@ _DTYPE_ELEMENT_SIZES = {
 
 # Canonical dtype for hidden-state tensors written to / read from Mooncake.
 HIDDEN_STATES_STORAGE_DTYPE = torch.bfloat16
+
+_KEY_SUFFIXES = {
+    "hidden_states": "hs",
+    "input_ids": "ids",
+    "target": "tgt",
+    "last_hidden_states": "lhs",
+}
 
 
 class EagleMooncakeStore(MooncakeHiddenStateStore):
@@ -293,6 +298,48 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
         logger.debug("put: completed key=%s, shapes=%s", key, shapes)
         return {"shapes": shapes, "dtypes": dtypes}
 
+    def put_from_reader(
+        self,
+        key: str,
+        nbytes: int,
+        read: Callable[[torch.Tensor], Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Publish a sample that ``read`` loads straight into a staging buffer.
+
+        This saves the copy ``put`` makes. ``read`` gets a uint8 buffer of ``nbytes`` and returns
+        the sample, whose tensors are views of that buffer. Returns the sample, whose tensors the
+        next put may overwrite, and the same metadata as ``put``.
+        """
+        self._ensure_initialized()
+        if self._host_buffer_pool is None or self._async_put_manager is None:
+            raise RuntimeError("put_from_reader() requires async_put_pool_size >= 1")
+        buf = self._host_buffer_pool.get_buffer()
+        self._async_put_manager.check_last_error()
+        self._async_put_manager.wait_for_buffer(buf.ptr)
+        sample = read(buf.view(nbytes))
+
+        tensors = {name: sample[name] for name in _KEY_SUFFIXES if sample.get(name) is not None}
+        if any(
+            tensor.dtype != HIDDEN_STATES_STORAGE_DTYPE
+            for name, tensor in tensors.items()
+            if name != "input_ids"
+        ):
+            # put() converts the dtype and stages again, possibly in this same buffer.
+            copies = {name: tensor.clone() for name, tensor in tensors.items()}
+            copies.setdefault("last_hidden_states", None)
+            return sample, self.put(key=key, **copies)
+
+        self._async_put_manager.submit(
+            [f"{key}_{_KEY_SUFFIXES[name]}" for name in tensors],
+            [tensor.data_ptr() for tensor in tensors.values()],
+            [tensor.numel() * tensor.element_size() for tensor in tensors.values()],
+            buf.ptr,
+        )
+        return sample, {
+            "shapes": {name: tuple(tensor.shape) for name, tensor in tensors.items()},
+            "dtypes": {name: tensor.dtype for name, tensor in tensors.items()},
+        }
+
     def flush(self) -> None:
         """Block until all in-flight async puts have completed.
 
@@ -377,8 +424,6 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             Eagle3TargetOutput with the retrieved tensors.
         """
         self._ensure_initialized()
-
-        from torchspec.models.target.eagle3_target_model import Eagle3TargetOutput
 
         keys = [f"{key}_hs", f"{key}_ids"]
         tensor_specs = [
@@ -474,18 +519,7 @@ class EagleMooncakeStore(MooncakeHiddenStateStore):
             offset += size
 
         try:
-            results = self._store.batch_get_into(keys, buffer_ptrs, sizes)
-            for i, (k, r) in enumerate(zip(keys, results)):
-                if r < 0:
-                    logger.warning("batch_get_into failed for %s with error code: %s", k, r)
-                    return None
-                if r != 0 and r != sizes[i]:
-                    logger.warning(
-                        "batch_get_into for %s: unexpected return %s (expected 0 or %s)",
-                        k,
-                        r,
-                        sizes[i],
-                    )
+            self.read_registered(keys, buffer_ptrs, sizes)
         except Exception as e:
             logger.warning("batch_get_into exception: %s", e)
             return None

@@ -40,12 +40,14 @@ Backpressure:
 
 import asyncio
 import time
+import traceback
 from collections import deque
 from typing import Any
 
 import ray
 from ray.exceptions import RayActorError
 
+from torchspec.offline.segment_format import SegmentFormatError
 from torchspec.utils.logging import logger
 from torchspec.utils.types import InferenceInput, InferenceOutput
 
@@ -165,9 +167,13 @@ class AsyncInferenceManager:
         self._metrics = MetricsCollector()
 
         self._prompt_buffer: deque[InferenceInput] = deque()
-        self._buffer_low_watermark = getattr(args, "inference_buffer_threshold", 32)
-        self._refill_size = getattr(args, "inference_fetch_batch", 1)
         self._batch_size = getattr(args, "inference_batch_size", 8)
+        # Refill stops at the watermark and dispatch waits for a full batch, so a
+        # watermark below the batch size would leave both waiting on each other.
+        self._buffer_low_watermark = max(
+            self._batch_size, getattr(args, "inference_buffer_threshold", 32)
+        )
+        self._refill_size = getattr(args, "inference_fetch_batch", 1)
         self._max_pool_size = getattr(args, "max_sample_pool_size", 0)
 
         self._running = True
@@ -479,9 +485,13 @@ class AsyncInferenceManager:
                 self._running = False
                 await self.controller.set_inference_error.remote(str(e))
                 raise
+            except SegmentFormatError as e:
+                # Skipping a damaged sample would train on less data than was captured.
+                logger.critical(f"Offline replay failed, terminating inference manager: {e}")
+                self._running = False
+                await self.controller.set_inference_error.remote(str(e))
+                raise
             except Exception as e:
-                import traceback
-
                 logger.error(f"Engine dispatch failed: {e}\n{traceback.format_exc()}")
                 return [(entry, e) for entry in entries]
 

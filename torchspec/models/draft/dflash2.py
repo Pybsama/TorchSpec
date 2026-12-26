@@ -36,6 +36,7 @@ from torchspec.models.draft.dflash import (
     DFlashDraftModel,
     build_target_layer_ids,
 )
+from torchspec.models.draft.dspark import K3DSparkMLAAttention
 
 _SERVING_KEY_REMAP = (
     ("context_proj.", "fc."),
@@ -439,8 +440,12 @@ class CandidateSelector(nn.Module):
         predecessor_ids: torch.Tensor,
         *,
         training_successor_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_in_top_k: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        """Score the top-k candidates; with ``return_in_top_k`` also say whether each
+        training successor was a candidate before it replaced the weakest one."""
         unary_logits, candidate_ids = torch.topk(logits, self.top_k, dim=-1, sorted=False)
+        missing = None
         if training_successor_ids is not None:
             matches = candidate_ids == training_successor_ids.unsqueeze(-1)
             missing = ~matches.any(dim=-1)
@@ -461,14 +466,16 @@ class CandidateSelector(nn.Module):
         predecessor = self.predecessor_codebook[predecessor_ids] * hidden
         successor = self.successor_codebook[candidate_ids]
         scores = unary_logits + torch.einsum("...r,...kr->...k", predecessor, successor)
+        if return_in_top_k:
+            if missing is None:
+                raise ValueError("return_in_top_k needs training_successor_ids")
+            return scores, candidate_ids, ~missing
         return scores, candidate_ids
 
 
 class DFlash2DecoderLayer(DFlashDecoderLayer):
     def __init__(self, config: DFlash2Config):
         if config.attention_mode == "mla":
-            from torchspec.models.draft.dspark import K3DSparkMLAAttention
-
             self.attention_class = K3DSparkMLAAttention
         super().__init__(config)
         conv_args = {
